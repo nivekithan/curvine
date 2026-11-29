@@ -30,6 +30,9 @@ use curvine_proto::{
     TransferTenantSummaryProto,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Semaphore;
 
 use super::service::{job_to_proto, reject_relative_segments};
 use super::{task_summary_to_proto, TransferService, TransferStore, TransferStoreBackend};
@@ -37,10 +40,26 @@ use super::{task_summary_to_proto, TransferService, TransferStore, TransferStore
 const DEFAULT_JOB_PAGE_SIZE: u32 = 20;
 const DEFAULT_TASK_PAGE_SIZE: u32 = 50;
 const MAX_TASK_PAGE_SIZE: u32 = 1000;
+/// Upper bound on submits that can hold a Tokio blocking-pool thread at once.
+/// The data path shares that pool, so a submit storm must not take all of it.
+const MAX_CONCURRENT_SUBMITS: usize = 64;
+/// A submit still running after this is reported as unavailable; submits are
+/// idempotent by client_request_id, so the caller can safely retry.
+const SUBMIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 struct RestState {
     service: TransferService<TransferStoreBackend>,
+    submit_slots: Arc<Semaphore>,
+}
+
+impl RestState {
+    fn new(service: TransferService<TransferStoreBackend>) -> Self {
+        Self {
+            service,
+            submit_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_SUBMITS)),
+        }
+    }
 }
 
 pub(crate) fn router(service: TransferService<TransferStoreBackend>) -> Router {
@@ -51,7 +70,7 @@ pub(crate) fn router(service: TransferService<TransferStoreBackend>) -> Router {
         .route("/api/transfer/jobs/:job_id/cancel", post(cancel_job))
         .route("/api/transfer/jobs/:job_id/retry", post(retry_job))
         .route("/api/transfer/tenants", get(list_tenants))
-        .with_state(RestState { service })
+        .with_state(RestState::new(service))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -102,6 +121,13 @@ impl ApiError {
     fn internal(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: message.into(),
+        }
+    }
+
+    fn unavailable(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
             message: message.into(),
         }
     }
@@ -341,68 +367,99 @@ async fn submit_job(
     let tenant = body.tenant.unwrap_or_default();
     let force = body.force;
     let file_count = files.len();
-    let service = state.service;
+    let service = state.service.clone();
+    let permit = match state.submit_slots.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            // The blocking pool is the same one the data path uses, so a full
+            // submit queue is rejected instead of queueing indefinitely.
+            return Err(ApiError::unavailable(
+                "transfer submit queue is full; retry shortly",
+            ));
+        }
+    };
 
     // SubmitTransfer is synchronous and may refresh the cluster snapshot or
     // fetch a status through a blocking helper, so keep it off the Tokio
-    // worker threads.
-    let submitted = tokio::task::spawn_blocking(move || {
-        let target_path = service
-            .default_target_for_source(kind, &source_path)
-            .map_err(ApiError::from_fs)?;
-        let mut command = TransferCommand {
-            kind,
-            source_path: source_path.clone(),
-            target_path: target_path.trim().to_string(),
-            client_request_id: TransferCommand::default_client_request_id_with_overwrite(
-                kind,
-                &source_path,
-                target_path.trim(),
-                overwrite,
-            ),
-            submitter: submitter.clone(),
-            tenant: tenant.clone(),
-            options: std::collections::BTreeMap::new(),
-            files,
-        };
-        if let Some(digest) = command.files_digest() {
-            command.client_request_id = format!("{}_files_{digest}", command.client_request_id);
-        }
-        command.set_overwrite(overwrite);
-
-        let existing = service
-            .get_transfer_by_request(&submitter, &command.client_request_id)
-            .map_err(ApiError::from_fs)?;
-        let command_bytes = serde_json::to_vec(&command)
-            .map_err(|err| ApiError::bad_request(format!("invalid command: {err}")))?;
-        let req = SubmitTransferRequest {
-            kind: kind as i32,
-            source_path: command.source_path.clone(),
-            target_path: command.target_path.clone(),
-            client_request_id: command.client_request_id.clone(),
-            submitter: command.submitter.clone(),
-            tenant: command.tenant.clone(),
-            command: command_bytes,
-            // Version 1 servers drop the files field and would load the whole root.
-            protocol_version: Some(if command.files.is_empty() { 1 } else { 2 }),
-        };
-        let mut job = service.submit_transfer(req).map_err(ApiError::from_fs)?;
-        let mut created = existing.is_none();
-        if force && job.state.is_terminal() {
-            job = service
-                .retry_transfer(&job.job_id)
+    // worker threads. The blocking task cannot be cancelled: a client that
+    // gives up still leaves the job (or its retry) to complete, and the job
+    // exists once it is accepted.
+    let submitted = tokio::time::timeout(
+        SUBMIT_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            // Hold the slot until the blocking work really finishes, not just
+            // until the HTTP caller stops waiting.
+            let _permit = permit;
+            let target_path = service
+                .default_target_for_source(kind, &source_path)
                 .map_err(ApiError::from_fs)?;
-            created = true;
-        }
-        Ok::<_, ApiError>((job, created))
-    })
+            let mut command = TransferCommand {
+                kind,
+                source_path: source_path.clone(),
+                target_path: target_path.trim().to_string(),
+                client_request_id: TransferCommand::default_client_request_id_with_overwrite(
+                    kind,
+                    &source_path,
+                    target_path.trim(),
+                    overwrite,
+                ),
+                submitter: submitter.clone(),
+                tenant: tenant.clone(),
+                options: std::collections::BTreeMap::new(),
+                files,
+            };
+            if let Some(digest) = command.files_digest() {
+                command.client_request_id = format!("{}_files_{digest}", command.client_request_id);
+            }
+            command.set_overwrite(overwrite);
+
+            let existing = service
+                .get_transfer_by_request(&submitter, &command.client_request_id)
+                .map_err(ApiError::from_fs)?;
+            let command_bytes = serde_json::to_vec(&command)
+                .map_err(|err| ApiError::bad_request(format!("invalid command: {err}")))?;
+            let req = SubmitTransferRequest {
+                kind: kind as i32,
+                source_path: command.source_path.clone(),
+                target_path: command.target_path.clone(),
+                client_request_id: command.client_request_id.clone(),
+                submitter: command.submitter.clone(),
+                tenant: command.tenant.clone(),
+                command: command_bytes,
+                // Version 1 servers drop the files field and would load the whole root.
+                protocol_version: Some(if command.files.is_empty() { 1 } else { 2 }),
+            };
+            let mut job = service.submit_transfer(req).map_err(ApiError::from_fs)?;
+            let mut created = existing.is_none();
+            if force && job.state.is_terminal() {
+                job = service
+                    .retry_transfer(&job.job_id)
+                    .map_err(ApiError::from_fs)?;
+                created = true;
+            }
+            Ok::<_, ApiError>((job, created))
+        }),
+    )
     .await;
     let (job, created) = match submitted {
-        Ok(result) => result?,
-        Err(err) => {
-            return Err(ApiError::internal(format!(
-                "transfer submit worker failed: {err}"
-            )))
+        Ok(Ok(result)) => result?,
+        Ok(Err(err)) => {
+            // JoinError's Display carries the panic payload; log it instead of
+            // echoing internals to the client.
+            log::error!("transfer submit task failed: {err}");
+            let message = if err.is_panic() {
+                "transfer submit failed"
+            } else {
+                "transfer submit was cancelled"
+            };
+            return Err(ApiError::internal(message));
+        }
+        Err(_) => {
+            log::warn!("transfer submit timed out after {:?}", SUBMIT_TIMEOUT);
+            return Err(ApiError::unavailable(format!(
+                "transfer submit timed out after {}s; retry shortly",
+                SUBMIT_TIMEOUT.as_secs()
+            )));
         }
     };
 
@@ -1127,7 +1184,7 @@ mod tests {
             updated_at: 1,
         });
         let service = TransferService::with_cache(store.clone(), cache, Duration::from_secs(60));
-        let state = RestState { service };
+        let state = RestState::new(service);
 
         let make_request = || {
             let mut headers = HeaderMap::new();
@@ -1159,6 +1216,23 @@ mod tests {
         let jobs = store.list_active_transfers().unwrap();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].target_path, "/data/dir/a.parquet");
+
+        // A submit storm that exhausts the blocking-pool budget is rejected
+        // instead of queueing indefinitely.
+        let held: Vec<_> = (0..MAX_CONCURRENT_SUBMITS)
+            .map(|_| state.submit_slots.clone().try_acquire_owned().unwrap())
+            .collect();
+        let (query, headers, body) = make_request();
+        let err = submit_job(State(state.clone()), query, headers, body)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            err.message.contains("retry shortly"),
+            "unexpected message: {}",
+            err.message
+        );
+        drop(held);
 
         let mut headers = HeaderMap::new();
         headers.insert(
