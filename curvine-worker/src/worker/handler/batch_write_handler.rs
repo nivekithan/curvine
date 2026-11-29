@@ -981,7 +981,8 @@ mod tests {
 
     // ---- SPDK siblings: rollback by evidence, eager quarantine ----
 
-    /// Writer fake: configurable flush outcome and sticky uncertain flag.
+    /// Writer fake. `uncertain` is the sticky flag as left by earlier writes;
+    /// a failing flush sets it, as `SpdkBdev::spdk_flush` does on timeout.
     struct FakeIO {
         flush_ok: bool,
         uncertain: bool,
@@ -1012,6 +1013,7 @@ mod tests {
             if self.flush_ok {
                 Ok(())
             } else {
+                self.uncertain = true;
                 Err(curvine_io::IOError::new(std::io::Error::other(
                     "flush timed out",
                 )))
@@ -1181,9 +1183,11 @@ mod tests {
             "batch-complete-flush-timeout",
             vec![
                 ok(),
+                // Certain until the flush times out: the evidence must be
+                // read after the flush, not snapshotted before it.
                 FakeIO {
                     flush_ok: false,
-                    uncertain: true,
+                    uncertain: false,
                 },
                 ok(),
             ],
